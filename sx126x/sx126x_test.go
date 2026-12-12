@@ -178,6 +178,11 @@ func TestNoAllocations(t *testing.T) {
 		if _, err := d.Rx(100); err != nil {
 			t.Fatal(err)
 		}
+		if err := d.StartRx(100); err != nil {
+			t.Fatal(err)
+		}
+		d.PollEvent()
+		d.ReadPacket()
 		d.GetSyncWord()
 		d.GetDeviceErrors()
 		d.GetLoraStats()
@@ -359,6 +364,66 @@ func TestRx(t *testing.T) {
 	got, err = d.Rx(100)
 	if err != nil || got != nil {
 		t.Errorf("Rx() on timeout = %q, %v", got, err)
+	}
+}
+
+func TestStartTx(t *testing.T) {
+	d, f := newTestDevice(t)
+	if err := d.StartTx([]byte("x"), 100); err != lora.ErrUndefinedLoraConf {
+		t.Errorf("StartTx without config = %v", err)
+	}
+	d.LoraConfig(testConfig())
+	if _, ok := d.PollEvent(); ok {
+		t.Fatal("PollEvent before StartTx reported an event")
+	}
+	if err := d.StartTx([]byte("hello"), 100); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := d.PollEvent()
+	if !ok || msg.EventType != lora.RadioEventTxDone {
+		t.Errorf("PollEvent() = %v, %v, want TxDone", msg.EventType, ok)
+	}
+	if _, ok := d.PollEvent(); ok {
+		t.Error("second PollEvent reported an event")
+	}
+	if string(f.buf[:5]) != "hello" {
+		t.Errorf("buffer = %q", f.buf[:5])
+	}
+	if f.rfMode != RFSWITCH_TX_HP {
+		t.Errorf("rf switch = %d, want TX_HP", f.rfMode)
+	}
+}
+
+func TestStartRx(t *testing.T) {
+	d, f := newTestDevice(t)
+	if err := d.StartRx(100); err != lora.ErrUndefinedLoraConf {
+		t.Errorf("StartRx without config = %v", err)
+	}
+	d.LoraConfig(testConfig())
+	f.rxPacket = []byte("world")
+	f.rxStart = 0x80
+	if err := d.StartRx(100); err != nil {
+		t.Fatal(err)
+	}
+	if f.rfMode != RFSWITCH_RX {
+		t.Errorf("rf switch = %d, want RX", f.rfMode)
+	}
+	msg, ok := d.PollEvent()
+	if !ok || msg.EventType != lora.RadioEventRxDone {
+		t.Fatalf("PollEvent() = %v, %v, want RxDone", msg.EventType, ok)
+	}
+	if got := d.ReadPacket(); string(got) != "world" {
+		t.Errorf("ReadPacket() = %q, want world", got)
+	}
+
+	f.rxPacket = nil
+	f.rxTimeout = true
+	if err := d.StartRx(100); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok = d.PollEvent()
+	if !ok || msg.EventType != lora.RadioEventTimeout {
+		t.Errorf("PollEvent() on timeout = %v, %v, want Timeout", msg.EventType, ok)
 	}
 }
 

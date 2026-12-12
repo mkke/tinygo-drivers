@@ -140,7 +140,7 @@ func (d *Device) waitEvent() lora.RadioEvent {
 }
 
 // PollEvent handles a pending interrupt and returns a radio event if there is one.
-// Use it to wait for events after SetRx, SetRxDutyCycle or SetCad.
+// Use it to wait for events after StartRx, StartTx, SetRx, SetRxDutyCycle or SetCad.
 func (d *Device) PollEvent() (lora.RadioEvent, bool) {
 	select {
 	case <-d.irqPending:
@@ -781,8 +781,12 @@ func (d *Device) LoraConfig(cnf lora.Config) {
 	d.SetBufferBaseAddress(0, 0)
 }
 
-// Tx sends a lora packet, (with timeout)
-func (d *Device) Tx(pkt []uint8, timeoutMs uint32) error {
+// StartTx starts sending a lora packet and returns without waiting for it
+// to leave. PollEvent then reports RadioEventTxDone when the packet is
+// sent, or RadioEventTimeout when timeoutMs passes first. StartTx answers
+// lora.ErrUndefinedLoraConf before LoraConfig, an error for a packet
+// longer than 255 bytes, and the error of the RF switch.
+func (d *Device) StartTx(pkt []uint8, timeoutMs uint32) error {
 	if d.loraConf.Freq == 0 {
 		return lora.ErrUndefinedLoraConf
 	}
@@ -810,7 +814,14 @@ func (d *Device) Tx(pkt []uint8, timeoutMs uint32) error {
 	d.SetDioIrqParams(irqVal, irqVal, SX126X_IRQ_NONE, SX126X_IRQ_NONE)
 	d.SetSyncWord(d.loraConf.SyncWord)
 	d.SetTx(timeoutMsToRtcSteps(timeoutMs))
+	return nil
+}
 
+// Tx sends a lora packet, (with timeout)
+func (d *Device) Tx(pkt []uint8, timeoutMs uint32) error {
+	if err := d.StartTx(pkt, timeoutMs); err != nil {
+		return err
+	}
 	msg := d.waitEvent()
 	if msg.EventType != lora.RadioEventTxDone {
 		return errUnexpectedTxRadioEvent
@@ -818,16 +829,21 @@ func (d *Device) Tx(pkt []uint8, timeoutMs uint32) error {
 	return nil
 }
 
-// LoraRx tries to receive a Lora packet (with timeout in milliseconds)
-func (d *Device) Rx(timeoutMs uint32) ([]uint8, error) {
+// StartRx starts receiving one lora packet and returns without waiting for
+// it. PollEvent then reports RadioEventRxDone when a packet arrived, which
+// ReadPacket reads, RadioEventCrcError for a packet with a wrong checksum,
+// or RadioEventTimeout when timeoutMs passes first. StartRx answers
+// lora.ErrUndefinedLoraConf before LoraConfig and the error of the RF
+// switch.
+func (d *Device) StartRx(timeoutMs uint32) error {
 	if d.loraConf.Freq == 0 {
-		return nil, lora.ErrUndefinedLoraConf
+		return lora.ErrUndefinedLoraConf
 	}
 
 	if d.controller != nil {
 		err := d.controller.SetRfSwitchMode(RFSWITCH_RX)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
 
@@ -840,6 +856,23 @@ func (d *Device) Rx(timeoutMs uint32) ([]uint8, error) {
 	d.SetPacketParam(d.loraConf.Preamble, d.loraConf.HeaderType, d.loraConf.Crc, 0xFF, d.loraConf.Iq)
 	d.SetDioIrqParams(irqVal, irqVal, SX126X_IRQ_NONE, SX126X_IRQ_NONE)
 	d.SetRx(timeoutMsToRtcSteps(timeoutMs))
+	return nil
+}
+
+// ReadPacket answers the packet the chip received, after PollEvent
+// reported RadioEventRxDone. The slice is the device's own buffer and holds
+// the packet until the next ReadPacket or Rx.
+func (d *Device) ReadPacket() []uint8 {
+	pLen, pStart := d.GetRxBufferStatus()
+	n := copy(d.pktBuf[:], d.readBufferAt(pStart, pLen))
+	return d.pktBuf[:n]
+}
+
+// Rx tries to receive a Lora packet (with timeout in milliseconds)
+func (d *Device) Rx(timeoutMs uint32) ([]uint8, error) {
+	if err := d.StartRx(timeoutMs); err != nil {
+		return nil, err
+	}
 
 	msg := d.waitEvent()
 
@@ -848,10 +881,7 @@ func (d *Device) Rx(timeoutMs uint32) ([]uint8, error) {
 	} else if msg.EventType != lora.RadioEventRxDone {
 		return nil, errUnexpectedRxRadioEvent
 	}
-
-	pLen, pStart := d.GetRxBufferStatus()
-	n := copy(d.pktBuf[:], d.readBufferAt(pStart, pLen))
-	return d.pktBuf[:n], nil
+	return d.ReadPacket(), nil
 }
 
 // Cad runs channel activity detection with the current Lora configuration.
