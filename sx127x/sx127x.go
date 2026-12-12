@@ -40,6 +40,8 @@ type Device struct {
 	spiTxBuf       [1]byte              // global Tx buffer to avoid heap allocations in interrupt
 	spiRxBuf       [1]byte              // global Rx buffer to avoid heap allocations in interrupt
 	rxData         [256]byte            // received packet
+	deadline       time.Time            // when PollEvent reports a timeout for the running operation
+	timing         bool                 // an operation with a deadline is running
 }
 
 // --------------------------------------------------
@@ -421,8 +423,11 @@ func (d *Device) SetPublicNetwork(enabled bool) {
 	}
 }
 
-// Tx sends a lora packet, (with timeout)
-func (d *Device) Tx(pkt []uint8, timeoutMs uint32) error {
+// StartTx starts sending a lora packet and returns without waiting for it
+// to leave. PollEvent then reports RadioEventTxDone when the packet is
+// sent, or RadioEventTimeout when timeoutMs passes first. StartTx answers
+// lora.ErrUndefinedLoraConf before LoraConfig.
+func (d *Device) StartTx(pkt []uint8, timeoutMs uint32) error {
 	if d.loraConf.Freq == 0 {
 		return lora.ErrUndefinedLoraConf
 	}
@@ -448,10 +453,17 @@ func (d *Device) Tx(pkt []uint8, timeoutMs uint32) error {
 
 	// Enable TX
 	d.SetOpMode(SX127X_OPMODE_TX)
+	d.startTimeout(timeoutMs)
+	return nil
+}
 
-	msg, ok := d.waitEvent(timeoutMs)
-	if !ok {
-		d.SetOpMode(SX127X_OPMODE_STANDBY)
+// Tx sends a lora packet, (with timeout)
+func (d *Device) Tx(pkt []uint8, timeoutMs uint32) error {
+	if err := d.StartTx(pkt, timeoutMs); err != nil {
+		return err
+	}
+	msg := d.waitEvent()
+	if msg.EventType == lora.RadioEventTimeout {
 		return errTxTimeout
 	}
 	if msg.EventType != lora.RadioEventTxDone {
@@ -460,33 +472,56 @@ func (d *Device) Tx(pkt []uint8, timeoutMs uint32) error {
 	return nil
 }
 
-// waitEvent waits up to timeoutMs for a radio event.
-func (d *Device) waitEvent(timeoutMs uint32) (lora.RadioEvent, bool) {
-	start := time.Now()
-	timeout := time.Duration(timeoutMs) * time.Millisecond
+// startTimeout makes PollEvent report a timeout once timeoutMs has passed
+// without an event.
+func (d *Device) startTimeout(timeoutMs uint32) {
+	d.deadline = time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	d.timing = true
+}
+
+// PollEvent handles a pending interrupt and returns a radio event if there
+// is one. Use it to wait for events after StartRx or StartTx. Once the
+// timeout given to them has passed without an event, it puts the chip into
+// standby and returns RadioEventTimeout.
+func (d *Device) PollEvent() (lora.RadioEvent, bool) {
+	select {
+	case <-d.irqPending:
+		d.HandleInterrupt()
+	default:
+	}
+	select {
+	case msg := <-d.radioEventChan:
+		d.timing = false
+		return msg, true
+	default:
+	}
+	if !time.Now().Before(d.deadline) && d.timing {
+		d.timing = false
+		d.SetOpMode(SX127X_OPMODE_STANDBY)
+		return lora.RadioEvent{EventType: lora.RadioEventTimeout}, true
+	}
+	return lora.RadioEvent{}, false
+}
+
+// waitEvent polls every millisecond until PollEvent returns an event.
+func (d *Device) waitEvent() lora.RadioEvent {
 	for {
-		select {
-		case <-d.irqPending:
-			d.HandleInterrupt()
-		default:
-		}
-		select {
-		case msg := <-d.radioEventChan:
-			return msg, true
-		default:
-		}
-		if time.Since(start) >= timeout {
-			return lora.RadioEvent{}, false
+		if msg, ok := d.PollEvent(); ok {
+			return msg
 		}
 		time.Sleep(time.Millisecond)
 	}
 }
 
-// Rx tries to receive a Lora packet (with timeout in milliseconds)
-// The returned slice is only valid until the next call to Rx.
-func (d *Device) Rx(timeoutMs uint32) ([]uint8, error) {
+// StartRx starts receiving one lora packet and returns without waiting for
+// it. PollEvent then reports RadioEventRxDone when a packet arrived, which
+// ReadPacket reads, or RadioEventTimeout when timeoutMs passes first. The
+// chip receives in continuous mode, because its single mode does not
+// handle timeouts, so the timeout is the driver's. StartRx answers
+// lora.ErrUndefinedLoraConf before LoraConfig.
+func (d *Device) StartRx(timeoutMs uint32) error {
 	if d.loraConf.Freq == 0 {
-		return nil, lora.ErrUndefinedLoraConf
+		return lora.ErrUndefinedLoraConf
 	}
 
 	d.setupLora()
@@ -499,26 +534,37 @@ func (d *Device) Rx(timeoutMs uint32) ([]uint8, error) {
 	d.WriteRegister(SX127X_REG_IRQ_FLAGS_MASK, ^(SX127X_IRQ_LORA_RXDONE_MASK | SX127X_IRQ_LORA_RXTOUT_MASK))
 	d.WriteRegister(SX127X_REG_FIFO_RX_BASE_ADDR, 0)
 
-	// Single RX mode don't properly handle Timeouts on sx127x, so we use Continuous RX
-	// and go back to standby when waitEvent times out.
 	d.SetOpMode(SX127X_OPMODE_RX)
+	d.startTimeout(timeoutMs)
+	return nil
+}
 
-	msg, ok := d.waitEvent(timeoutMs)
-	if !ok {
-		d.SetOpMode(SX127X_OPMODE_STANDBY)
-		return nil, nil
-	}
-	if msg.EventType != lora.RadioEventRxDone {
-		return nil, errUnexpectedRxRadioEvent
-	}
-
-	// Get the received payload
+// ReadPacket answers the packet the chip received, after PollEvent
+// reported RadioEventRxDone. The slice is the device's own buffer and holds
+// the packet until the next ReadPacket or Rx.
+func (d *Device) ReadPacket() []uint8 {
 	pLen := d.ReadRegister(SX127X_REG_RX_NB_BYTES)
 	d.WriteRegister(SX127X_REG_FIFO_ADDR_PTR, d.ReadRegister(SX127X_REG_FIFO_RX_CURRENT_ADDR))
 
 	rxData := d.rxData[:pLen]
 	d.ReadFifo(rxData)
-	return rxData, nil
+	return rxData
+}
+
+// Rx tries to receive a Lora packet (with timeout in milliseconds)
+// The returned slice is only valid until the next call to Rx.
+func (d *Device) Rx(timeoutMs uint32) ([]uint8, error) {
+	if err := d.StartRx(timeoutMs); err != nil {
+		return nil, err
+	}
+	msg := d.waitEvent()
+	if msg.EventType == lora.RadioEventTimeout {
+		return nil, nil
+	}
+	if msg.EventType != lora.RadioEventRxDone {
+		return nil, errUnexpectedRxRadioEvent
+	}
+	return d.ReadPacket(), nil
 }
 
 // Cad runs channel activity detection with the current Lora configuration.
@@ -537,10 +583,10 @@ func (d *Device) Cad(timeoutMs uint32) (bool, error) {
 
 	d.SetOpMode(SX127X_OPMODE_STANDBY)
 	d.SetOpMode(SX127X_OPMODE_CAD)
+	d.startTimeout(timeoutMs)
 
-	msg, ok := d.waitEvent(timeoutMs)
-	if !ok {
-		d.SetOpMode(SX127X_OPMODE_STANDBY)
+	msg := d.waitEvent()
+	if msg.EventType == lora.RadioEventTimeout {
 		return false, errCadTimeout
 	}
 	if msg.EventType != lora.RadioEventCadDone {

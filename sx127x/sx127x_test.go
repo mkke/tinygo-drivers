@@ -171,6 +171,11 @@ func TestNoAllocations(t *testing.T) {
 		if _, err := d.Rx(100); err != nil {
 			t.Fatal(err)
 		}
+		if err := d.StartRx(100); err != nil {
+			t.Fatal(err)
+		}
+		d.PollEvent()
+		d.ReadPacket()
 		d.LastPacketRSSI()
 		d.GetVersion()
 		if _, err := d.Cad(100); err != nil {
@@ -269,6 +274,80 @@ func TestRx(t *testing.T) {
 	got, err = d.Rx(5)
 	if err != nil || got != nil {
 		t.Errorf("Rx() on timeout = %q, %v", got, err)
+	}
+}
+
+func TestStartTx(t *testing.T) {
+	d, f := newTestDevice(t)
+	if err := d.StartTx([]byte("x"), 10); err != lora.ErrUndefinedLoraConf {
+		t.Errorf("StartTx without config = %v", err)
+	}
+	d.LoraConfig(testConfig())
+	if _, ok := d.PollEvent(); ok {
+		t.Fatal("PollEvent before StartTx reported an event")
+	}
+	if err := d.StartTx([]byte("hello"), 100); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := d.PollEvent()
+	if !ok || msg.EventType != lora.RadioEventTxDone {
+		t.Errorf("PollEvent() = %v, %v, want TxDone", msg.EventType, ok)
+	}
+	if string(f.fifo[:5]) != "hello" {
+		t.Errorf("fifo = %q", f.fifo[:5])
+	}
+
+	f.noTxDone = true
+	if err := d.StartTx([]byte("hello"), 0); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok = d.PollEvent()
+	if !ok || msg.EventType != lora.RadioEventTimeout {
+		t.Errorf("PollEvent() after the timeout = %v, %v, want Timeout", msg.EventType, ok)
+	}
+	if mode := f.regs[SX127X_REG_OP_MODE] & SX127X_OPMODE_MASK; mode != SX127X_OPMODE_STANDBY {
+		t.Errorf("mode after timeout = %d, want standby", mode)
+	}
+	if _, ok := d.PollEvent(); ok {
+		t.Error("PollEvent reported a second timeout")
+	}
+}
+
+func TestStartRx(t *testing.T) {
+	d, f := newTestDevice(t)
+	if err := d.StartRx(10); err != lora.ErrUndefinedLoraConf {
+		t.Errorf("StartRx without config = %v", err)
+	}
+	d.LoraConfig(testConfig())
+	f.rxPacket = []byte("world")
+	f.rxStart = 0x40
+	if err := d.StartRx(100); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := d.PollEvent()
+	if !ok || msg.EventType != lora.RadioEventRxDone {
+		t.Fatalf("PollEvent() = %v, %v, want RxDone", msg.EventType, ok)
+	}
+	if got := d.ReadPacket(); string(got) != "world" {
+		t.Errorf("ReadPacket() = %q, want world", got)
+	}
+
+	f.rxPacket = nil
+	if err := d.StartRx(60_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.PollEvent(); ok {
+		t.Error("PollEvent before the timeout reported an event")
+	}
+	if err := d.StartRx(0); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok = d.PollEvent()
+	if !ok || msg.EventType != lora.RadioEventTimeout {
+		t.Errorf("PollEvent() after the timeout = %v, %v, want Timeout", msg.EventType, ok)
+	}
+	if mode := f.regs[SX127X_REG_OP_MODE] & SX127X_OPMODE_MASK; mode != SX127X_OPMODE_STANDBY {
+		t.Errorf("mode after timeout = %d, want standby", mode)
 	}
 }
 
