@@ -21,6 +21,7 @@ import (
 )
 
 var flagXtensa = flag.Bool("xtensa", true, "Enable Xtensa tests")
+var flagTinygo = flag.String("tinygo", "tinygo", "TinyGo command that runs each tinygo line")
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: go run ./smoketest.go smoketest.txt")
@@ -113,7 +114,11 @@ func runSmokeTest(filename string) error {
 		output := &bytes.Buffer{}
 		output.Write(lineBytes)
 		output.Write([]byte("\n"))
-		cmd := exec.Command(fields[0], fields[1:]...)
+		name := fields[0]
+		if name == "tinygo" {
+			name = *flagTinygo
+		}
+		cmd := exec.Command(name, fields[1:]...)
 		cmd.Stdout = output
 		cmd.Stderr = output
 

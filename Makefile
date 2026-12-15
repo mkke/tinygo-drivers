@@ -7,10 +7,11 @@ FMT_PATHS = ./
 fmt-check:
 	@unformatted=$$(gofmt -l $(FMT_PATHS)); [ -z "$$unformatted" ] && exit 0; echo "Unformatted:"; for fn in $$unformatted; do echo "  $$fn"; done; exit 1
 
+TINYGO ?= tinygo
 XTENSA ?= 1
 smoke-test:
 	@mkdir -p build
-	@go run ./smoketest.go -xtensa=$(XTENSA) smoketest.sh
+	@go run ./smoketest.go -xtensa=$(XTENSA) -tinygo=$(TINYGO) smoketest.sh
 
 
 # rwildcard is a recursive version of $(wildcard) 

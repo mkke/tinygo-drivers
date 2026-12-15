@@ -1,6 +1,11 @@
 ## Communication style
 Use a simple direct communication style when you speak to the operator.
 
+## Building with the mallorn TinyGo fork
+`make smoke-test` runs `$(TINYGO)`, `tinygo` unless set. On this machine every build names Homebrew's compiler and the mallorn TinyGo fork as its root:
+`make smoke-test TINYGO=/opt/homebrew/opt/tinygo/libexec/tinygo TINYGOROOT=~/git/tinygo`.
+The `tinygo` on PATH is a Homebrew script that sets Homebrew's own root and ignores `TINYGOROOT`. `~/git/tinygo/MallornFork.md` describes the fork.
+
 ## Comments
 Use simple direct communication for content outside of the code like comments, PR descriptions, PR titles, commit messages, and issues.
 
